@@ -67,6 +67,23 @@
   .card .actions { display: flex; gap: 6px; }
   .card .actions .grow { flex: 1; }
   .list { display: grid; gap: 6px; }
+  #postbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 50; display: flex; gap: 14px; align-items: center;
+             padding: 10px 18px 12px; background: var(--panel); border-top: 1px solid var(--line);
+             box-shadow: 0 -6px 18px rgba(0,0,0,.08); animation: pb-in .25s ease-out; }
+  @keyframes pb-in { from { transform: translateY(100%); } to { transform: none; } }
+  body.has-postbar { padding-bottom: 92px; }
+  #postbar .pb-thumb { width: 46px; height: 58px; flex: none; border-radius: 6px; overflow: hidden; background: var(--chip); }
+  #postbar .pb-thumb img, #postbar .pb-thumb video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  #postbar .pb-main { flex: 1; min-width: 0; display: grid; gap: 5px; }
+  #postbar .pb-top { display: flex; gap: 6px; align-items: baseline; min-width: 0; }
+  #postbar .pb-top .grow { flex: 1; }
+  #postbar .pb-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  #postbar .pb-pct { font-variant-numeric: tabular-nums; font-weight: 700; }
+  #postbar .pb-meter { height: 8px; border-radius: 999px; background: var(--chip); overflow: hidden; }
+  #postbar .pb-meter span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .5s ease; }
+  #postbar.up .pb-meter span { background: var(--ok); }
+  #postbar.bad .pb-meter span { background: var(--bad); }
+  #postbar .pb-line { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .item { display: grid; grid-template-columns: 56px 1fr auto; gap: 12px; align-items: center; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
   .item .mini { width: 56px; height: 70px; border-radius: 5px; overflow: hidden; background: var(--chip); cursor: zoom-in; }
   .item .mini img, .item .mini video { width: 100%; height: 100%; object-fit: cover; }
@@ -205,12 +222,17 @@ const jobs = (q) => api("GET", "/v1/jobs?" + new URLSearchParams(q));
 //   liveLog: () => {name, why} | null  what the Log tab's "Live" should follow, when something of yours runs
 //   logKinds: {kind: "Label"}          names for <kind>-<account>-<stamp>.log files
 //   emptyText: tab => html             what an account with nothing queued says
-const hooks = { headerLinks: [], refresh: [], top: [], bottom: [], liveLog: [], logKinds: {}, emptyText: null };
+//   itemExtra: job => html             more under a queued or posted job's line (e.g. a per-post option)
+//   tabs: [{id, title, render}]        tabs of your own, after the accounts; render: () => html
+//   workerPanel: () => html            in Settings, in place of "Worker output" (it's still on the Log tab)
+const hooks = { headerLinks: [], refresh: [], top: [], bottom: [], liveLog: [], itemExtra: [], tabs: [], logKinds: {}, emptyText: null, workerPanel: null };
 window.lanecast = {
   extend(h) {
-    for (const k of ["headerLinks", "refresh", "top", "bottom", "liveLog"]) if (h[k]) hooks[k].push(h[k]);
+    for (const k of ["headerLinks", "refresh", "top", "bottom", "liveLog", "itemExtra"]) if (h[k]) hooks[k].push(h[k]);
+    if (h.tabs) hooks.tabs.push(...h.tabs);
     Object.assign(hooks.logKinds, h.logKinds || {});
     if (h.emptyText) hooks.emptyText = h.emptyText;
+    if (h.workerPanel) hooks.workerPanel = h.workerPanel;
   },
 };
 const PREF = k => "lanecast." + k;  // localStorage keys
@@ -351,6 +373,7 @@ function tabList() {
   for (const s of state.schedules || []) {
     if (!list.some(t => t.lane === s.lane)) list.push({ ...blank, lane: s.lane, title: s.lane });
   }
+  for (const t of hooks.tabs) list.push({ ...blank, lane: "~" + t.id, title: t.title, isPlugin: true, render: t.render });
   const hasSettings = d.settings.fields.length || d.settings.actions.length
     || d.tabs.some(t => t.fields.some(f => f.settings) || t.setup.some(c => c.settings));
   if (hasSettings) list.push({ ...blank, lane: SETTINGS, title: "Settings", isSettings: true });
@@ -428,6 +451,7 @@ function logBox(key, lines, summary, openByDefault = false) {
   </details>`;
 }
 function workerPanel() {
+  if (hooks.workerPanel) return hooks.workerPanel() || "";
   const w = state.workerLog;
   if (!w) return "";
   return `<section class="panel">
@@ -684,6 +708,7 @@ function item(j, right, extra = "") {
       <div class="title">${esc(titleOf(j))}</div>
       <div class="muted">${esc(kindLabel(j))}${j.lane ? " · " + esc(j.lane.startsWith(APP() + "/") ? j.lane.slice(APP().length + 1) : j.lane) : ""}${extra}</div>
       ${j.last_error ? `<div class="err">${esc(j.last_error)}</div>` : ""}
+      ${hooks.itemExtra.map(f => f(j) || "").join("")}
     </div>
     <div class="row">${right}</div>
   </div>`;
@@ -956,6 +981,10 @@ function render() {
     keepScroll(() => app.innerHTML = `${state.error ? `<div class="banner">${esc(state.error)}</div>` : ""}${logsPanel()}`);
     return;
   }
+  if (tab && tab.isPlugin) {
+    keepScroll(() => app.innerHTML = `${state.error ? `<div class="banner">${esc(state.error)}</div>` : ""}${tab.render() || ""}`);
+    return;
+  }
   keepScroll(() => app.innerHTML = `
     ${state.error ? `<div class="banner">${esc(state.error)}</div>` : ""}
     ${dead.length ? `<section class="panel">
@@ -999,7 +1028,84 @@ function render() {
 }
 
 // No auto-refresh: the page loads once and redraws after your own changes (act() refreshes).
-// Reload the page to see anything new. Only the Log tab follows live output.
+// Reload the page to see anything new. Only the Log tab follows live output, and the posting bar below.
+
+// --- the posting bar: while a post is going up, a bar along the bottom of every tab says which, the
+// worker's latest line, and how far it's got (left: just started; right: up on Instagram) ---
+// Progress comes from the worker's own lines for the job. Instagram processing the media has no lines
+// while it runs, so that stretch creeps forward with the time taken (it's usually 20 s to a minute).
+const POST_STEPS = [
+  [/^→ #/, 2], [/^preparing /, 5], [/^\d+ file\(s\):/, 12], [/uploading to the outbox|reusing Instagram container/, 18],
+  [/^uploaded; Instagram is fetching/, 30, 80, 45], [/^container \d+ ready/, 82], [/^publishing$/, 88, 98, 6],
+  [/^posted https|^✓ |^song: |^no song|^song not added|^(official API )?invited /, 100],  // a song or invites come once it's up
+];
+state.postbar = null;
+function postProgress(lines, id) {
+  let from = -1;
+  lines.forEach((l, k) => { if (cleanLine(l).includes(`→ #${id} `)) from = k; });
+  const mine = from < 0 ? [] : lines.slice(from).map(cleanLine);
+  let pct = 1, creep = null, failed = false, up = false, last = "";
+  for (const raw of mine) {
+    const t = raw.replace(/^\d\d:\d\d:\d\d\s+/, ""), at = raw.slice(0, 8), body = t.trim();
+    if (!body) continue;
+    const link = /^✓ /.test(body) && (body.match(/"permalink": "([^"]+)"/) || [])[1];
+    last = /^✓ /.test(body) ? `Done${link ? ": " + link : ""}` : body;
+    if (/^[✗↻] /.test(body)) failed = true;
+    if (/^→ #/.test(body)) failed = false;  // a new attempt
+    for (const [re, v, to, secs] of POST_STEPS) if (re.test(body) && v >= pct) {
+      pct = v; up = up || v === 100;
+      creep = to ? { to, secs, at } : null;
+    }
+  }
+  if (creep && !up) {  // waiting on Instagram: move toward `to`, quickly at first
+    const [h, m, sec] = creep.at.split(":").map(Number), started = new Date(); started.setHours(h, m, sec, 0);
+    const waited = Math.max(0, (Date.now() - started) / 1000);
+    pct += (creep.to - pct) * (1 - Math.exp(-waited / creep.secs));
+  }
+  return { pct: Math.min(100, pct), up, failed, last };
+}
+async function pollPostbar() {
+  if (document.hidden) return;
+  try {
+    if (!state.loaded) return;
+    const running = (await jobs({ state: "running" }))  // laneq is shared: only this app's posts
+      .filter(j => (j.lane || "").startsWith(APP() + "/") && (j.type === "publish_post" || (j.payload && j.payload.preview)));
+    const was = state.postbar;
+    if (!running.length) {
+      state.postbar = null;
+      drawPostbar();
+      if (was && state.loaded && !state.busy && !editing()) refresh();  // it finished: show it in the history
+      return;
+    }
+    const log = await api("GET", "/api/worker-log").catch(() => null);
+    state.postbar = { job: running[0], more: running.length - 1, lines: (log && log.lines) || [] };
+  } catch { state.postbar = null; }
+  drawPostbar();
+}
+function drawPostbar() {
+  let bar = document.getElementById("postbar");
+  const pb = state.postbar;
+  if (!pb) { if (bar) bar.remove(); document.body.classList.remove("has-postbar"); return; }
+  if (!bar) { bar = document.createElement("div"); bar.id = "postbar"; bar.setAttribute("role", "status"); document.body.appendChild(bar); }
+  document.body.classList.add("has-postbar");
+  const j = pb.job, g = postProgress(pb.lines, j.id), acct = accountOf(j.lane);
+  const who = (tabList().find(t => t.account === acct) || {}).title || acct || j.lane;
+  const label = g.failed ? "Ran into a problem" : g.up ? "Up on Instagram · finishing (collaborators, song)" : "Posting";
+  const thumb = media(j)[0];
+  bar.className = g.failed ? "bad" : g.up ? "up" : "";
+  bar.innerHTML = `
+    <div class="pb-thumb">${thumb ? mediaTag(thumb) : ""}</div>
+    <div class="pb-main">
+      <div class="pb-top"><strong>${esc(label)}</strong><span class="muted">·</span><span>${esc(who)}</span><span class="muted">·</span>
+        <span class="pb-title" title="${esc(titleOf(j))}">${esc(titleOf(j))}</span>
+        ${pb.more ? `<span class="chip">+${pb.more} more</span>` : ""}<span class="grow"></span><span class="pb-pct">${Math.floor(g.pct)}%</span></div>
+      <div class="pb-meter"><span style="width:${g.pct.toFixed(1)}%"></span></div>
+      <div class="pb-line muted" title="${esc(g.last)}">${esc(g.last || "starting…")}</div>
+    </div>`;
+}
+setInterval(pollPostbar, 2000);
+setInterval(() => { if (state.postbar) drawPostbar(); }, 500);  // the creep, between polls
+pollPostbar();
 </script>
 <script src="/plugin.js"></script>
 <script>refresh();</script>

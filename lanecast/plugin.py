@@ -42,7 +42,7 @@ class Plugin:
 
     def page_extra(self):
         """A JS file the dashboard loads after its own script (served as /plugin.js), or None.
-        It can call lanecast.extend({...}) to add header links, panels and log sources."""
+        It can call lanecast.extend({...}) to add header links, panels, tabs and log sources."""
         return None
 
     def dashboard_extra(self):
@@ -85,6 +85,10 @@ class Plugin:
 
     def after_publish(self, job, permalink):
         """Called once a post is up (e.g. to record it somewhere)."""
+
+    def on_attention(self, job, error):
+        """Called when a job stops as needs attention (failed for good, or out of attempts),
+        e.g. to tell someone. Runs on its own thread; exceptions are only logged."""
 
     # --- usage stats ---
     def stats(self):

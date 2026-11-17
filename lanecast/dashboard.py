@@ -261,13 +261,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, code, body=None, ctype="application/json"):
         data = b"" if body is None else body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
-        self.send_response(code)
-        if data:
-            self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(code)
+            if data:
+                self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
+        except ConnectionError:  # the page stopped waiting (moved on, reloaded): nobody to tell
+            pass
 
     def same_site(self):
         origin = self.headers.get("Origin")

@@ -29,7 +29,7 @@ import urllib.request
 
 from . import store
 from .media import API_MAX_CAROUSEL, PostError, run
-from .queue import Permanent, RetryAfter
+from .queue import Permanent, RetryAfter, say
 
 VERSION = os.environ.get("GRAPH_VERSION", "v23.0")
 GRAPH = f"https://graph.instagram.com/{VERSION}"
@@ -194,15 +194,28 @@ def contain(ig, items, urls, caption, job):
     """Create containers and wait until Instagram has processed them."""
     if len(items) > API_MAX_CAROUSEL:
         raise Permanent(f"{len(items)} items; the API allows {API_MAX_CAROUSEL} per carousel")
+    # payload "ig_collaborators": usernames invited as collaborators (on the post itself, or a
+    # carousel's parent). If Instagram refuses them, the post goes up without; the plugin can invite later.
+    names = (getattr(job, "payload", None) or {}).get("ig_collaborators") or []
+    extra = {"collaborators": json.dumps(names)} if names else {}
+
+    def make(**params):
+        if extra:
+            try:
+                return ig.call("POST", f"{ig.uid}/media", **params, **extra)["id"]
+            except IGError as e:
+                say(f"  Instagram refused the collaborators ({e}); posting without them")
+                if hasattr(job, "save"):  # so the plugin knows to invite them another way
+                    job.save(collaborators_refused=str(e)[:300])
+        return ig.call("POST", f"{ig.uid}/media", **params)["id"]
     # Videos go through the outbox like photos: this API rejects direct (resumable)
     # uploads with "video_url is required".
     if len(items) == 1:
         kind, path = items[0]
         if kind == "image":
-            container = ig.call("POST", f"{ig.uid}/media", image_url=urls[path.name], caption=caption)["id"]
+            container = make(image_url=urls[path.name], caption=caption)
         else:
-            container = ig.call("POST", f"{ig.uid}/media", media_type="REELS", video_url=urls[path.name],
-                                caption=caption)["id"]
+            container = make(media_type="REELS", video_url=urls[path.name], caption=caption)
     else:
         children = []
         for kind, path in items:
@@ -212,8 +225,7 @@ def contain(ig, items, urls, caption, job):
             children.append(ig.call("POST", f"{ig.uid}/media", is_carousel_item="true", **media)["id"])
         for c in children:
             ig.wait(c)
-        container = ig.call("POST", f"{ig.uid}/media", media_type="CAROUSEL",
-                            children=",".join(children), caption=caption)["id"]
+        container = make(media_type="CAROUSEL", children=",".join(children), caption=caption)
     ig.wait(container)
     job.save(container=container)
     return container
@@ -272,5 +284,8 @@ def classify(err):
             return Permanent(str(err))
         return err  # 5xx: transient
     if isinstance(err, PostError) and "could not process media" in str(err):
-        return Permanent(str(err))
+        # Usually Instagram's processing failing once (seen 2026-11-14: "ERROR ERROR" on a carousel that
+        # went up fine on the retry). The next attempt makes fresh containers (reuse_container drops an
+        # ERROR one); a file Instagram really can't take fails every attempt and ends as needs attention.
+        return RetryAfter(f"Instagram couldn't process the media this time; retrying with a fresh upload in 15 min: {err}", 900)
     return err

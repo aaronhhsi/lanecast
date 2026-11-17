@@ -20,6 +20,7 @@ import shutil
 import socket
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import urllib.error
@@ -172,6 +173,16 @@ def handlers():
     return {"publish_post": run_publish, "refresh_token": run_refresh, **PLUGIN.handlers()}
 
 
+def attention(job, error):
+    """Tell the plugin a job stopped as needs attention, without holding up the worker."""
+    def run():
+        try:
+            PLUGIN.on_attention(job, error)
+        except Exception as e:  # noqa: BLE001 — telling someone must never break the worker
+            say(f"  (couldn't report #{job.id}: {type(e).__name__}: {e})")
+    threading.Thread(target=run, daemon=True, name=f"attention-{job.id}").start()
+
+
 def handle(laneq, lease, mode):
     job = Job(laneq, lease)
     label = f"#{job.id} {job.job['type']} {job.job.get('key', '')}"
@@ -184,18 +195,21 @@ def handle(laneq, lease, mode):
     except Exception as e:  # noqa: BLE001 — every failure is reported to the queue
         err = ig_api.classify(e)
         detail = "".join(traceback.format_exception_only(type(e), e)).strip()
+        last = job.job.get("attempts", 0) >= (job.job.get("max_attempts") or 0) > 0
         try:
             if isinstance(err, Permanent):
                 job.fail(str(err), permanent=True)
                 say(f"  ✗ needs attention: {err}")
             elif isinstance(err, RetryAfter):
                 job.fail(str(err), retry_after=err.seconds)
-                say(f"  ↻ {err}; retrying in {err.seconds // 60} min")
+                say(f"  ✗ needs attention (out of attempts): {err}" if last else f"  ↻ {err}; retrying in {err.seconds // 60} min")
             else:
                 job.fail(detail)
-                say(f"  ↻ {detail}; will retry")
+                say(f"  ✗ needs attention (out of attempts): {detail}" if last else f"  ↻ {detail}; will retry")
         except LeaseLost:
-            pass
+            return
+        if isinstance(err, Permanent) or last:
+            attention(job, str(err) if isinstance(err, (Permanent, RetryAfter)) else detail)
         return
     try:
         job.complete(result)
