@@ -153,6 +153,9 @@ class Outbox:
         self.dir = workdir / "outbox"
         self.dir.mkdir()
         run("git", "init", "-q", "-b", "main", cwd=self.dir)
+        # The token is in the URL: no credential helper, so Git Credential Manager doesn't save it as a
+        # second GitHub account ("x-access-token") and ask which account to use at every push after.
+        run("git", "config", "credential.helper", "", cwd=self.dir)
         run("git", "remote", "add", "origin", f"https://x-access-token:{github_token()}@github.com/{repo}.git", cwd=self.dir)
 
     def publish(self, files):
