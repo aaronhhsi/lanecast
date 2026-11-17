@@ -149,6 +149,11 @@
   .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); margin-right: 4px; animation: blink 1.2s infinite; }
   @keyframes blink { 50% { opacity: .3; } }
   @media (prefers-reduced-motion: reduce) { .live-dot { animation: none; } }
+  .hist-filter { gap: 6px; margin-bottom: 4px; }
+  .hist-filter button[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); }
+  h3.hist-day { margin: 12px 0 2px; font-size: 12px; color: var(--muted); }
+  .item .mini.icon { display: grid; place-items: center; font-size: 22px; cursor: default; }
+  .hist-text { font-size: 12px; overflow-wrap: anywhere; }
   @media (max-width: 860px) { .logs { grid-template-columns: 1fr; } .logs .pick { max-height: 220px; } .logs pre.log { height: 60vh; } }
   .uploads { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
   .uploads .mini { width: 72px; height: 90px; border-radius: 6px; overflow: hidden; background: var(--chip); position: relative; }
@@ -219,16 +224,16 @@ const jobs = (q) => api("GET", "/v1/jobs?" + new URLSearchParams(q));
 //   headerLinks: () => html            links in the top bar
 //   refresh: async tab => {}           load more data when the page refreshes (put it on state)
 //   top / bottom: tab => html          panels above / below a tab's own (tab is null-safe)
-//   liveLog: () => {name, why} | null  what the Log tab's "Live" should follow, when something of yours runs
+//   historyRow: job => {kind?, text?} | null  how a finished job of yours reads in the Log tab's History
 //   logKinds: {kind: "Label"}          names for <kind>-<account>-<stamp>.log files
 //   emptyText: tab => html             what an account with nothing queued says
 //   itemExtra: job => html             more under a queued or posted job's line (e.g. a per-post option)
 //   tabs: [{id, title, render}]        tabs of your own, after the accounts; render: () => html
 //   workerPanel: () => html            in Settings, in place of "Worker output" (it's still on the Log tab)
-const hooks = { headerLinks: [], refresh: [], top: [], bottom: [], liveLog: [], itemExtra: [], tabs: [], logKinds: {}, emptyText: null, workerPanel: null };
+const hooks = { headerLinks: [], refresh: [], top: [], bottom: [], historyRow: [], itemExtra: [], tabs: [], logKinds: {}, emptyText: null, workerPanel: null };
 window.lanecast = {
   extend(h) {
-    for (const k of ["headerLinks", "refresh", "top", "bottom", "liveLog", "itemExtra"]) if (h[k]) hooks[k].push(h[k]);
+    for (const k of ["headerLinks", "refresh", "top", "bottom", "historyRow", "itemExtra"]) if (h[k]) hooks[k].push(h[k]);
     if (h.tabs) hooks.tabs.push(...h.tabs);
     Object.assign(hooks.logKinds, h.logKinds || {});
     if (h.emptyText) hooks.emptyText = h.emptyText;
@@ -258,11 +263,13 @@ function fmtIn(ms) {
 const preview = j => (j.payload && j.payload.preview) || {};
 const titleOf = j => preview(j).title || j.key || `${j.type} #${j.id}`;
 const media = j => preview(j).media || [];
+// A video thumbnail is a still of its middle frame (seeking makes the browser draw it; "#t=0.5" often didn't).
+const MIDDLE_FRAME = "this.currentTime = isFinite(this.duration) ? this.duration / 2 : 0.5";
 function mediaTag(m, attrs = "") {
   if (!m) return "";
   return m.type === "image"
     ? `<img src="${esc(m.url)}" loading="lazy" alt="" ${attrs}>`
-    : `<video src="${esc(m.url)}#t=0.5" preload="metadata" muted playsinline ${attrs}></video>`;
+    : `<video src="${esc(m.url)}" preload="metadata" muted playsinline onloadedmetadata="${MIDDLE_FRAME}" ${attrs}></video>`;
 }
 const kindLabel = j => ({ carousel: "Carousel", image: "Photo", reel: "Reel" }[preview(j).kind] || j.type);
 
@@ -334,8 +341,23 @@ function saveValue(lane, kind, i, path) {
   const value = state.drafts[id] ?? "";
   act(async () => { await api("POST", path, { value }); delete state.drafts[id]; delete state.replacing[id]; });
 }
-const saveField = (lane, i) => saveValue(lane, "field", i,
-  lane === SETTINGS ? `/api/settings/fields/${i}` : `/api/tabs/${encodeURIComponent(lane)}/fields/${i}`);
+// A field's draft is kept under its key, not its position (which moves when a plugin adds a field); the key
+// goes along with the save so the server refuses it if the field at that position is now another one.
+// Save does nothing until the field is edited: a second press used to send "" and erase what was just saved
+// (for a secret, whose box is always blank, any press did). Clearing a value is still possible: empty the box.
+state.savedAt = {};
+function saveField(lane, i, key) {
+  const id = draftId(lane, "field", key || i);
+  if (!(id in state.drafts)) return;
+  const value = state.drafts[id];
+  const path = lane === SETTINGS ? `/api/settings/fields/${i}` : `/api/tabs/${encodeURIComponent(lane)}/fields/${i}`;
+  act(async () => {
+    await api("POST", path, { value, key });
+    delete state.drafts[id];
+    state.savedAt[id] = Date.now();
+    setTimeout(() => { delete state.savedAt[id]; render(); }, 2500);
+  });
+}
 // An action button: enqueue each of its jobs.
 function runAction(lane, i) {
   const a = lane === SETTINGS ? state.dash.settings.actions[i] : tabList().find(t => t.lane === lane).actions[i];
@@ -475,48 +497,108 @@ function keepScroll(fn) {
   });
 }
 
-// --- the Log tab: the output of whatever is running, or any earlier pull/import ---
-state.logSel = "live";
-try { state.logSel = localStorage.getItem(PREF("logSel")) || "live"; } catch {}
+// --- the Log tab: a history of everything that's run, the worker's output, and each pull/import's own log ---
+state.logSel = "history";
+try { state.logSel = localStorage.getItem(PREF("logSel")) || "history"; } catch {}
+if (state.logSel === "live") state.logSel = "history";  // "Live" was the worker's log under another name
+state.histFilter = "all";
+try { state.histFilter = localStorage.getItem(PREF("histFilter")) || "all"; } catch {}
 const titleFor = m => (tabList().find(t => t.account === m || accountOf(t.lane) === m) || {}).title || m;
 const fmtAgo = sec => { const s = Date.now() / 1000 - sec; return s < 60 ? "just now" : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : fmtWhen(new Date(sec * 1000)); };
-// What "Live" shows: whatever a plugin says is running (with its own log), else the worker's log.
-function liveLog() {
-  for (const f of hooks.liveLog) { const r = f(); if (r) return r; }
-  const extra = ((state.logList && state.logList.extra) || []).find(x => x.running);
-  if (extra) return { name: extra.name, why: extra.title };
-  const run = (state.active || []).find(j => j.state === "running");
-  return { name: "worker", why: run ? `${kindLabel(run)}: ${titleOf(run)}` : "" };
+// laneq's newest-first list is ordered by lane before time, so ask each of this app's lanes and merge.
+async function loadHistory(force) {
+  if (!force && state.histAt && Date.now() - state.histAt < 10000) return;
+  const lanes = (state.lanes || []).map(l => l.name).filter(n => n.startsWith(APP() + "/"));
+  const lists = await Promise.all(lanes.map(l => jobs({ lane: l, state: "succeeded,dead", newest: "true", limit: 60 }).catch(() => [])));
+  const when = j => new Date(j.finished_at || j.updated_at || 0);
+  state.logHistory = lists.flat().sort((a, b) => when(b) - when(a)).slice(0, 250);
+  state.histAt = Date.now();
 }
-async function loadLogs() {
+async function loadLogs(force) {
   try {
     state.logList = await api("GET", "/api/logs");
-    const name = state.logSel === "live" ? liveLog().name : state.logSel;
-    state.log = await api("GET", `/api/logs/${encodeURIComponent(name)}`);
+    if (state.logSel === "history") await loadHistory(force);
+    else state.log = await api("GET", `/api/logs/${encodeURIComponent(state.logSel)}`);
   } catch (e) { state.log = { name: state.logSel, lines: [], error: e.message }; }
 }
 function pickLog(name) {
   state.logSel = name;
   try { localStorage.setItem(PREF("logSel"), name); } catch {}
-  loadLogs().then(render);
+  loadLogs(true).then(render);
+}
+function pickHist(f) {
+  state.histFilter = f;
+  try { localStorage.setItem(PREF("histFilter"), f); } catch {}
+  render();
+}
+// One finished (or failed, or retrying) job: what it was and how it went. Plugins can say more (hooks.historyRow).
+const HIST_GROUPS = { all: "All", posts: "Posts", other: "Pulls & renewals", failed: "Failed" };
+const isPostJob = j => !!preview(j).kind;
+const isFailed = j => j.state === "dead" || !!j.last_error;
+function historyRow(j) {
+  const r = j.result || {};
+  let row = { kind: isPostJob(j) ? kindLabel(j) : j.type === "refresh_token" ? "Token renewal" : j.type, text: "" };
+  if (j.type === "refresh_token" && r.expires_in_days != null) row.text = `Renewed · good for ${Math.round(r.expires_in_days)} more days`;
+  else if (isPostJob(j)) row.text = j.state !== "succeeded" ? "" : r.mode && r.mode !== "live" ? `${r.mode} run (not posted)` : "Posted";
+  else row.text = Object.entries(r).filter(([k, v]) => !["member", "log"].includes(k) && v !== "" && v != null && typeof v !== "object" || Array.isArray(v))
+    .map(([k, v]) => Array.isArray(v) ? v.join("; ") : `${k.replace(/_/g, " ")}: ${v}`).join(" · ");
+  for (const f of hooks.historyRow) { const o = f(j); if (o) row = { ...row, ...o }; }
+  return row;
+}
+function historyPanel() {
+  const retrying = (state.active || []).filter(j => j.last_error && (j.lane || "").startsWith(APP() + "/"));
+  const all = [...retrying, ...(state.logHistory || [])];
+  const pass = { posts: isPostJob, other: j => !isPostJob(j), failed: isFailed }[state.histFilter] || (() => true);
+  for (const j of all) state.byId[j.id] = j;
+  const nFailed = all.filter(isFailed).length;
+  const chips = Object.entries(HIST_GROUPS).map(([k, t]) => `<button aria-pressed="${state.histFilter === k}" onclick='pickHist("${k}")'>${t}${k === "failed" && nFailed ? ` <span class="chip bad">${nFailed}</span>` : ""}</button>`).join("");
+  let day = "";
+  const rows = all.filter(pass).map(j => {
+    const at = new Date(j.finished_at || j.updated_at || j.run_at), dk = dayKey(at);
+    const head = dk !== day ? `<h3 class="hist-day">${esc(fmtNight(at))}</h3>` : "";
+    day = dk;
+    const h = historyRow(j), r = j.result || {}, who = titleFor(accountOf(j.lane));
+    const logName = r.log ? String(r.log).split(/[\\/]/).pop() : "";
+    const status = j.state === "dead" ? ` <span class="chip bad">failed after ${j.attempts} attempts</span>`
+      : j.last_error ? ` <span class="chip warn">retrying · attempt ${j.attempts}</span>` : "";
+    const right = (r.permalink ? `<a href="${esc(r.permalink)}" target="_blank" rel="noopener">Instagram ↗</a>` : "")
+      + (logName ? `<button onclick='pickLog(${esc(JSON.stringify(logName))})'>Log</button>` : "");
+    const mini = media(j)[0] ? `<div class="mini" onclick="openViewer(${j.id})">${mediaTag(media(j)[0])}</div>`
+      : `<div class="mini icon">${j.type === "refresh_token" ? "🔑" : "⬇"}</div>`;
+    return head + `<div class="item">
+      ${mini}
+      <div class="meta">
+        <div class="title">${esc(isPostJob(j) ? titleOf(j) : `${h.kind} · ${who}`)}</div>
+        <div class="muted">${isPostJob(j) ? `${esc(h.kind)} · ${esc(who)} · ` : ""}${esc(fmtTime(at))}${status}</div>
+        ${h.text ? `<div class="muted hist-text">${esc(h.text)}</div>` : ""}
+        ${j.last_error ? `<div class="err">${esc(j.last_error)}</div>` : ""}
+      </div>
+      <div class="row">${right}</div>
+    </div>`;
+  }).join("");
+  return `<div class="row hist-filter">${chips}</div>
+    <div class="list">${rows || `<div class="muted">Nothing here yet.</div>`}</div>`;
 }
 function logsPanel() {
-  const L = state.logList || { files: [], extra: [] }, live = liveLog(), now = Date.now() / 1000;
+  const L = state.logList || { files: [], extra: [] }, now = Date.now() / 1000;
   const fresh = t => t && now - t < 20;  // written to in the last 20 s: still going
   const btn = (name, title, sub, on) => `<button aria-pressed="${state.logSel === name}" onclick='pickLog(${esc(JSON.stringify(name))})'>
       <span>${on ? `<span class="live-dot"></span>` : ""}${esc(title)}</span>${sub ? `<span class="sub">${esc(sub)}</span>` : ""}</button>`;
-  const running = !!live.why;
-  const list = btn("live", "Live: whatever is running", running ? live.why : "nothing running; showing the worker", !!running)
+  const run = (state.active || []).find(j => j.state === "running");
+  const list = btn("history", "History", "every post, pull and token renewal, newest first", false)
     + `<h3>Logs</h3>`
-    + btn("worker", "Worker", "every job: posts, token renewals and more" + (L.worker ? ` · ${fmtAgo(L.worker)}` : ""), fresh(L.worker))
+    + btn("worker", "Worker", run ? `now: ${kindLabel(run)} · ${titleOf(run)}` : "every job: posts, token renewals and more" + (L.worker ? ` · ${fmtAgo(L.worker)}` : ""), !!run || fresh(L.worker))
     + (L.extra || []).map(x => btn(x.name, x.title, x.sub || "", !!x.running)).join("")
     + (L.files.length ? `<h3>Job logs</h3>` + L.files.map(f => btn(f.name, `${hooks.logKinds[f.kind] || f.kind} · ${titleFor(f.member)}`,
         `${fmtWhen(new Date(f.mtime * 1000))} · ${fmtBytes(f.size)}`, fresh(f.mtime))).join("") : "");
+  if (state.logSel === "history") return `<section class="panel">
+    <h2>History <span class="muted" style="font-weight:400">the ${(state.logHistory || []).length} most recent</span></h2>
+    <div class="logs"><div class="pick">${list}</div><div>${historyPanel()}</div></div>
+  </section>`;
   const g = state.log || { lines: [] };
   const label = n => n === "worker" ? "Worker" : (((L.extra || []).find(x => x.name === n) || {}).title || n || "");
-  const name = state.logSel === "live" ? `Live → ${label(g.name)}` : label(g.name);
   return `<section class="panel">
-    <h2>Log <span class="muted" style="font-weight:400">${esc(name)}</span><span class="grow"></span>
+    <h2>Log <span class="muted" style="font-weight:400">${esc(label(g.name))}</span><span class="grow"></span>
       <button onclick="copyLog()" title="Copy the whole log">${state.copied === "log" ? "Copied" : "Copy"}</button></h2>
     <div class="logs">
       <div class="pick">${list}</div>
@@ -794,18 +876,18 @@ function lanePanel(s) {
 // A draftable input: its value comes from the draft if there is one.
 function draftInput(id, { value = "", multiline = false, secret = false, placeholder = "" }) {
   const v = esc(state.drafts[id] ?? value), attrs = `data-draft="${esc(id)}" placeholder="${esc(placeholder)}"
-    oninput="state.drafts[this.dataset.draft] = this.value" autocomplete="off" spellcheck="false"`;
+    oninput="state.drafts[this.dataset.draft] = this.value; const b = this.nextElementSibling; if (b &amp;&amp; b.tagName === 'BUTTON') { b.disabled = false; b.removeAttribute('title'); b.classList.add('primary'); b.textContent = 'Save'; }" autocomplete="off" spellcheck="false"`;
   return multiline ? `<textarea class="text" ${attrs}>${v}</textarea>`
     : `<input class="text" type="${secret ? "password" : "text"}" value="${v}" ${attrs}>`;
 }
 
 function fieldRow(tab, f, i) {
-  const L = esc(JSON.stringify(tab.lane)), id = draftId(tab.lane, "field", i);
+  const L = esc(JSON.stringify(tab.lane)), id = draftId(tab.lane, "field", f.key || i);
   const placeholder = f.secret && f.set ? "saved; paste a new one to replace it" : f.placeholder;
   return `<div class="field">
-    <label>${esc(f.label)} ${f.secret ? (f.set ? `<span class="chip ok">saved</span>` : f.optional ? `<span class="chip">optional</span>` : `<span class="chip warn">not set</span>`) : ""}</label>
+    <label>${esc(f.label)} ${f.set ? `<span class="chip ok">saved</span>` : f.optional ? `<span class="chip">optional</span>` : f.secret ? `<span class="chip warn">not set</span>` : ""}</label>
     <div class="row">${draftInput(id, { value: f.secret ? "" : f.value, multiline: f.multiline, secret: f.secret, placeholder })}
-      <button onclick='saveField(${L}, ${i})' ${id in state.drafts ? "class='primary'" : ""}>Save</button></div>
+      <button onclick='saveField(${L}, ${i}, ${esc(JSON.stringify(f.key || ""))})' ${id in state.drafts ? "class='primary'" : state.savedAt[id] ? "" : "disabled title='Type or paste a new value first'"}>${state.savedAt[id] && !(id in state.drafts) ? "Saved ✓" : "Save"}</button></div>
     ${f.help ? `<div class="muted">${esc(f.help)}</div>` : ""}
   </div>`;
 }
@@ -882,7 +964,7 @@ function settingsPanel() {
     const checks = t.setup.map((c, i) => [c, i]).filter(([c]) => c.settings);
     const fields = fieldSections(t, t.fields, f => f.settings, false);
     if (!fields && !checks.length) return "";
-    const items = [...t.fields.filter(f => f.settings).map(f => ({ label: f.label, ok: f.set })),
+    const items = [...t.fields.filter(f => f.settings).map(f => ({ label: f.label, ok: f.set, optional: f.optional })),
                    ...checks.map(([c]) => ({ label: c.label, ok: c.done }))];
     return settingsGroup(t.lane, t.title, items, `${fields}
       ${checks.length ? `<div class="checks" style="margin-top:12px">${checks.map(([c, i]) => checkRow(t, c, i)).join("")}</div>` : ""}`);
@@ -977,10 +1059,12 @@ function render() {
   const progressEnd = hooks.bottom.map(f => f(tab) || "").join("");
   const isAccount = tab && !tab.isSettings && !tab.isLog && tab.account;
 
-  if (tab && tab.isLog) {
-    keepScroll(() => app.innerHTML = `${state.error ? `<div class="banner">${esc(state.error)}</div>` : ""}${logsPanel()}`);
+  if (tab && tab.isLog) {  // redrawn every 2 s: only touch the page when something changed (thumbnails reload)
+    const html = `${state.error ? `<div class="banner">${esc(state.error)}</div>` : ""}${logsPanel()}`;
+    if (html !== state.logHtml) { state.logHtml = html; keepScroll(() => app.innerHTML = html); }
     return;
   }
+  state.logHtml = null;  // another tab is drawn: the Log tab must draw in full next time
   if (tab && tab.isPlugin) {
     keepScroll(() => app.innerHTML = `${state.error ? `<div class="banner">${esc(state.error)}</div>` : ""}${tab.render() || ""}`);
     return;
@@ -1093,15 +1177,37 @@ function drawPostbar() {
   const label = g.failed ? "Ran into a problem" : g.up ? "Up on Instagram · finishing (collaborators, song)" : "Posting";
   const thumb = media(j)[0];
   bar.className = g.failed ? "bad" : g.up ? "up" : "";
-  bar.innerHTML = `
-    <div class="pb-thumb">${thumb ? mediaTag(thumb) : ""}</div>
+  // Built once per post; after that only the text and the meter change, so the thumbnail isn't reloaded
+  // every half second (a video restarted each time). A video shows a still of its middle frame.
+  const key = `${j.id}|${thumb ? thumb.url : ""}`;
+  if (bar.dataset.key !== key) {
+    bar.dataset.key = key;
+    const still = !thumb ? "" : thumb.type === "image" ? `<img src="${esc(thumb.url)}" alt="">`
+      : `<video src="${esc(thumb.url)}" preload="metadata" muted playsinline
+          onloadedmetadata="${MIDDLE_FRAME}"></video>`;
+    bar.innerHTML = `
+    <div class="pb-thumb">${still}</div>
     <div class="pb-main">
-      <div class="pb-top"><strong>${esc(label)}</strong><span class="muted">·</span><span>${esc(who)}</span><span class="muted">·</span>
-        <span class="pb-title" title="${esc(titleOf(j))}">${esc(titleOf(j))}</span>
-        ${pb.more ? `<span class="chip">+${pb.more} more</span>` : ""}<span class="grow"></span><span class="pb-pct">${Math.floor(g.pct)}%</span></div>
-      <div class="pb-meter"><span style="width:${g.pct.toFixed(1)}%"></span></div>
-      <div class="pb-line muted" title="${esc(g.last)}">${esc(g.last || "starting…")}</div>
+      <div class="pb-top"><strong class="pb-label"></strong><span class="muted">·</span><span class="pb-who"></span><span class="muted">·</span>
+        <span class="pb-title"></span><span class="chip pb-more" hidden></span><span class="grow"></span><span class="pb-pct"></span></div>
+      <div class="pb-meter"><span></span></div>
+      <div class="pb-line muted"></div>
     </div>`;
+  }
+  const set = (sel, text, title) => {
+    const el = bar.querySelector(sel);
+    if (el.textContent !== text) el.textContent = text;
+    if (title !== undefined && el.title !== title) el.title = title;
+  };
+  set(".pb-label", label);
+  set(".pb-who", who);
+  set(".pb-title", titleOf(j), titleOf(j));
+  set(".pb-pct", `${Math.floor(g.pct)}%`);
+  set(".pb-line", g.last || "starting…", g.last);
+  const more = bar.querySelector(".pb-more");
+  more.hidden = !pb.more;
+  set(".pb-more", pb.more ? `+${pb.more} more` : "");
+  bar.querySelector(".pb-meter span").style.width = `${g.pct.toFixed(1)}%`;
 }
 setInterval(pollPostbar, 2000);
 setInterval(() => { if (state.postbar) drawPostbar(); }, 500);  // the creep, between polls

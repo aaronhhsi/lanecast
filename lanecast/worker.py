@@ -173,11 +173,12 @@ def handlers():
     return {"publish_post": run_publish, "refresh_token": run_refresh, **PLUGIN.handlers()}
 
 
-def attention(job, error):
-    """Tell the plugin a job stopped as needs attention, without holding up the worker."""
+def attention(job, error, final=True):
+    """Tell the plugin a job stopped as needs attention (or, not final, is failing again
+    but will retry), without holding up the worker."""
     def run():
         try:
-            PLUGIN.on_attention(job, error)
+            (PLUGIN.on_attention if final else PLUGIN.on_retrying)(job, error)
         except Exception as e:  # noqa: BLE001 — telling someone must never break the worker
             say(f"  (couldn't report #{job.id}: {type(e).__name__}: {e})")
     threading.Thread(target=run, daemon=True, name=f"attention-{job.id}").start()
@@ -208,14 +209,24 @@ def handle(laneq, lease, mode):
                 say(f"  ✗ needs attention (out of attempts): {detail}" if last else f"  ↻ {detail}; will retry")
         except LeaseLost:
             return
+        why = str(err) if isinstance(err, (Permanent, RetryAfter)) else detail
         if isinstance(err, Permanent) or last:
-            attention(job, str(err) if isinstance(err, (Permanent, RetryAfter)) else detail)
+            attention(job, why)
+        elif job.job.get("attempts") == 2:
+            attention(job, why, final=False)
         return
     try:
         job.complete(result)
         say(f"  ✓ {json.dumps(result, ensure_ascii=False)}")
     except LeaseLost as e:
         say(f"  ✗ finished but {e}")
+        return
+    def done():
+        try:
+            PLUGIN.on_complete(job, result)
+        except Exception as e:  # noqa: BLE001 — an announcement must never break the worker
+            say(f"  (on_complete for #{job.id} failed: {type(e).__name__}: {e})")
+    threading.Thread(target=done, daemon=True, name=f"complete-{job.id}").start()
 
 
 def main(plugin=None, argv=None):

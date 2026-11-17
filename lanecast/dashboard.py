@@ -100,6 +100,7 @@ def field_status(f):
     v = store.get(f["file"], f["key"])
     out = {k: f[k] for k in ("label", "help", "section", "secret", "multiline", "placeholder", "settings", "optional") if k in f}
     out["set"] = bool(v.strip())
+    out["key"] = f["key"]  # the page saves by position and sends this along, so a moved field can't take another's value
     if not f.get("secret"):
         out["value"] = v
     return out
@@ -153,6 +154,13 @@ def find_tab(lane):
         if t["lane"] == lane:
             return t
     raise NotFound
+
+
+def same_field(f, data):
+    """The field the page meant: fields are saved by position, which moves when a plugin adds one."""
+    if data.get("key") and data["key"] != f["key"]:
+        raise ValueError("the settings changed since this page loaded; reload the page and save again")
+    return f
 
 
 def save(f, value):
@@ -371,10 +379,10 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, stats.view(PLUGIN))
             return True
         if m := re.fullmatch(r"/api/settings/fields/(\d+)", path):
-            save(item(settings_config()["fields"], int(m[1])), value())
+            save(same_field(item(settings_config()["fields"], int(m[1])), data), value())
         # A tab is named by its lane ("app/account"), which the page sends encoded as one segment.
         elif m := re.fullmatch(r"/api/tabs/([^/]+)/fields/(\d+)", path):
-            save(item(find_tab(urllib.parse.unquote(m[1])).get("fields", []), int(m[2])), value())
+            save(same_field(item(find_tab(urllib.parse.unquote(m[1])).get("fields", []), int(m[2])), data), value())
         elif m := re.fullmatch(r"/api/tabs/([^/]+)/setup/(\d+)/value", path):
             save_check(item(find_tab(urllib.parse.unquote(m[1])).get("setup", []), int(m[2])), value())
         elif m := re.fullmatch(r"/api/tabs/([^/]+)/setup/(\d+)/open", path):

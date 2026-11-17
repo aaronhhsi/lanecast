@@ -90,6 +90,14 @@ class Plugin:
         """Called when a job stops as needs attention (failed for good, or out of attempts),
         e.g. to tell someone. Runs on its own thread; exceptions are only logged."""
 
+    def on_complete(self, job, result):
+        """Called after a job succeeds, with its result (e.g. to announce a post that went up).
+        Runs on its own thread; exceptions are only logged."""
+
+    def on_retrying(self, job, error):
+        """Called once when a job fails a second time and will still be retried: an early
+        warning before it runs out of attempts. Runs on its own thread; exceptions are only logged."""
+
     # --- usage stats ---
     def stats(self):
         """Extra totals for the usage report, e.g. {"media_bytes": ...} for media kept elsewhere."""
