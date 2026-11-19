@@ -408,7 +408,14 @@ function currentTab() {
   return list.find(t => t.lane === want) || list[0] || null;
 }
 function selectTab(lane) { location.hash = encodeURIComponent(lane); }
-window.addEventListener("hashchange", () => refresh());  // switching tabs loads that tab fresh
+// Switching tabs shows the tab at once with what's already loaded, then loads it fresh.
+window.addEventListener("hashchange", () => {
+  if (state.loaded) {
+    state.history = (state.history || []).filter(j => inTab(j, currentTab()));  // not the last tab's posts
+    render();
+  }
+  refresh();
+});
 // A tab shows its lane and the lanes under it ("<lane>:<anything>", e.g. a side lane
 // for imports that mustn't hold up the main one). Jobs outside any lane (e.g. token
 // refreshes) belong to every tab.
@@ -420,6 +427,10 @@ const laneOf = tab => tab && !tab.isSettings && !tab.isLog ? tab.lane : null;
 // --- data ---
 async function refresh() {
   try {
+    // Settings' own extras start now, alongside everything else, rather than after it.
+    const startTab = currentTab(), onSettings = startTab && startTab.isSettings;
+    const extras = onSettings ? Promise.all([api("GET", "/api/worker-log").catch(() => null), api("GET", "/api/stats").catch(() => null)])
+      : Promise.resolve([null, null]);
     const [lanes, schedules, active, dead, dash] = await Promise.all([
       api("GET", "/v1/lanes"), api("GET", "/v1/schedules"),
       jobs({ state: "queued,running" }), jobs({ state: "dead" }),
@@ -437,8 +448,9 @@ async function refresh() {
       .flat().filter(j => !lane || j.lane === lane || (j.payload && j.payload.preview))  // posts only from sub-lanes, not imports or token refreshes
       .sort((a, b) => new Date(b.finished_at || 0) - new Date(a.finished_at || 0)).slice(0, 12);
     const tab = currentTab();
-    const workerLog = tab && tab.isSettings ? await api("GET", "/api/worker-log").catch(() => null) : null;
-    const usage = tab && tab.isSettings ? await api("GET", "/api/stats").catch(() => null) : null;
+    const [workerLog, usage] = tab && tab.isSettings
+      ? (onSettings ? await extras : await Promise.all([api("GET", "/api/worker-log").catch(() => null), api("GET", "/api/stats").catch(() => null)]))
+      : [null, null];
     Object.assign(state, { active, dead, history, held, workerLog, usage, loaded: true });
     for (const h of hooks.refresh) { try { await h(tab); } catch (e) { console.error(e); } }
     document.title = dash.name; $("#app-name").textContent = dash.name;

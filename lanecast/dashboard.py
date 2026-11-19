@@ -39,6 +39,7 @@ from pathlib import Path
 
 from . import instagram, posts, store
 from .plugin import Plugin
+from .queue import say
 
 PAGE = Path(__file__).resolve().parent / "web" / "index.html"
 PASS_HEADERS = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "X-Total-Count",
@@ -341,9 +342,10 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(400, {"error": str(e)})
         except urllib.error.HTTPError as e:
             self.reply(502, {"error": f"laneq refused it: {e.read().decode(errors='replace')}"})
-        except OSError as e:
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
             self.reply(502, {"error": f"laneq isn't answering ({e})"})
-        except Exception as e:  # noqa: BLE001 - report it to the page
+        except Exception as e:  # noqa: BLE001 - report it to the page (a file error is the app's, not laneq's)
+            say(f"dashboard: POST {self.path} failed: {type(e).__name__}: {e}")
             self.reply(500, {"error": str(e)})
 
     def do_PUT(self):
