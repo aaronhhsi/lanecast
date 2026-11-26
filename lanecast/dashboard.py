@@ -47,6 +47,24 @@ PASS_HEADERS = ("Content-Type", "Content-Length", "Content-Range", "Accept-Range
 PLUGIN = Plugin()
 
 
+
+def trusted_host(host):
+    """localhost or an IP address (not a domain name, which DNS rebinding could point here)."""
+    import ipaddress
+    h = (host or "").strip()
+    if h.startswith("["):
+        h = h[1:h.find("]")] if "]" in h else h[1:]
+    elif h.count(":") == 1:
+        h = h.split(":")[0]
+    h = h.rstrip(".").lower()
+    if h == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        return False
+
 class NotFound(Exception):
     pass
 
@@ -280,6 +298,17 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         except ConnectionError:  # the page stopped waiting (moved on, reloaded): nobody to tell
             pass
+
+    def parse_request(self):
+        """Every request (reads too) must be addressed to localhost or an IP address. A page that points its own
+        domain at 127.0.0.1 (DNS rebinding) sends that domain as Host, and the browser then treats it as this
+        dashboard's site, so same_site() alone can't tell. An IP address can't be rebound."""
+        if not super().parse_request():
+            return False
+        if trusted_host(self.headers.get("Host")):
+            return True
+        self.reply(403, {"error": "open the dashboard at http://127.0.0.1 or http://localhost"})
+        return False
 
     def same_site(self):
         origin = self.headers.get("Origin")
